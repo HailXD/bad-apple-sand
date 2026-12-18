@@ -8,7 +8,10 @@ import numpy as np
 from cupyx.scipy.fft import dctn, idctn
 from cupyx.scipy.ndimage import distance_transform_edt, gaussian_filter
 
-INPUT_VIDEO = "badapple.mp4"
+VARIANTS = (
+    ("badapple.mp4", "badapple_sand.mp4", 1.0),
+    ("badapple.mp4", "badapple_sand-quarter.mp4", 0.25),
+)
 KERNEL_FILE = "kernels.c"
 FFMPEG_BIN = "ffmpeg"
 FFPROBE_BIN = "ffprobe"
@@ -18,9 +21,6 @@ DCT_NORM = "ortho"
 BASE_GRAIN_COUNT = 1000000
 BASE_SAND_BUDGET = 0.24
 SKIP_EXISTING = True
-VARIANTS = (
-    ("badapple_sand.mp4", 1.0)
-)
 
 SUBSTEPS = 3
 FRAME_PAD = 10
@@ -349,11 +349,11 @@ class SandArtEngine:
         return cp.asnumpy(self.out_rgb)
 
 
-def build_encoder_cmd(w, h, fps_str, use_nvenc, out_path):
+def build_encoder_cmd(w, h, fps_str, use_nvenc, in_path, out_path):
     base = [
         FFMPEG_BIN, "-y", "-hide_banner", "-loglevel", "error",
         "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{w}x{h}", "-r", fps_str, "-i", "-",
-        "-i", INPUT_VIDEO,
+        "-i", in_path,
         "-map", "0:v:0", "-map", "1:a:0?"
     ]
     if use_nvenc:
@@ -366,17 +366,17 @@ def build_encoder_cmd(w, h, fps_str, use_nvenc, out_path):
     return base + enc + ["-c:a", "copy", "-shortest", out_path]
 
 
-def run_pipeline(w, h, fps_str, use_gpu, out_path, sand_scale):
+def run_pipeline(w, h, fps_str, use_gpu, in_path, out_path, sand_scale):
     engine = SandArtEngine(w, h, sand_scale=sand_scale)
     frame_bytes = w * h
     dec_cmd = [FFMPEG_BIN, "-hide_banner", "-loglevel", "error"]
     if use_gpu:
         dec_cmd += ["-hwaccel", "cuda"]
-    dec_cmd += ["-i", INPUT_VIDEO, "-f", "rawvideo", "-pix_fmt", "gray", "-"]
+    dec_cmd += ["-i", in_path, "-f", "rawvideo", "-pix_fmt", "gray", "-"]
 
     decoder = subprocess.Popen(dec_cmd, stdout=subprocess.PIPE, bufsize=frame_bytes * 8)
     encoder = subprocess.Popen(
-        build_encoder_cmd(w, h, fps_str, use_gpu, out_path),
+        build_encoder_cmd(w, h, fps_str, use_gpu, in_path, out_path),
         stdin=subprocess.PIPE, bufsize=frame_bytes * 24
     )
     idx = 0
@@ -398,14 +398,14 @@ def run_pipeline(w, h, fps_str, use_gpu, out_path, sand_scale):
 
 
 def render_video():
-    w, h, fps_str, _ = probe_video(INPUT_VIDEO)
     use_gpu = has_nvenc()
-    for out_path, sand_scale in VARIANTS:
+    for in_path, out_path, sand_scale in VARIANTS:
         if SKIP_EXISTING and os.path.exists(out_path):
             continue
-        rc = run_pipeline(w, h, fps_str, use_gpu, out_path, sand_scale)
+        w, h, fps_str, _ = probe_video(in_path)
+        rc = run_pipeline(w, h, fps_str, use_gpu, in_path, out_path, sand_scale)
         if rc != 0 and use_gpu:
-            run_pipeline(w, h, fps_str, False, out_path, sand_scale)
+            run_pipeline(w, h, fps_str, False, in_path, out_path, sand_scale)
 
 
 if __name__ == "__main__":
