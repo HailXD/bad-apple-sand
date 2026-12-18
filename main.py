@@ -19,8 +19,7 @@ BASE_GRAIN_COUNT = 1000000
 BASE_SAND_BUDGET = 0.24
 SKIP_EXISTING = True
 VARIANTS = (
-    ("badapple_sand.mp4", 1.0),
-    ("badapple_sand-quarter.mp4", 0.25),
+    ("badapple_sand.mp4", 1.0)
 )
 
 SUBSTEPS = 3
