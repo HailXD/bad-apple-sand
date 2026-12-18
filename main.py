@@ -1,5 +1,6 @@
 import json
 import math
+import os
 import shutil
 import subprocess
 import cupy as cp
@@ -8,14 +9,19 @@ from cupyx.scipy.fft import dctn, idctn
 from cupyx.scipy.ndimage import distance_transform_edt, gaussian_filter
 
 INPUT_VIDEO = "badapple.mp4"
-OUTPUT_VIDEO = "badapple_sand.mp4"
 FFMPEG_BIN = "ffmpeg"
 FFPROBE_BIN = "ffprobe"
 PIX_FMT_OUT = "yuv420p"
 DCT_NORM = "ortho"
 
-GRAIN_COUNT = 1000000
-SAND_BUDGET = 0.24
+BASE_GRAIN_COUNT = 1000000
+BASE_SAND_BUDGET = 0.24
+SKIP_EXISTING = True
+VARIANTS = (
+    ("badapple_sand.mp4", 1.0),
+    ("badapple_sand-quarter.mp4", 0.25),
+)
+
 SUBSTEPS = 3
 FRAME_PAD = 10
 COARSE_DIV = 4
@@ -33,6 +39,8 @@ FINE_MID_GAIN = 4.6
 FINE_SHARP_GAIN = 1.55
 MAX_FINE_FORCE = 6.5
 CLEAR_SWEEP_GAIN = 16.5
+BARE_THRESH = 0.0025
+BARE_RAMP = 400.0
 TRAIL_DECAY = 0.82
 TRAIL_GAIN = 0.032
 
@@ -379,14 +387,17 @@ def has_nvenc():
 
 
 class SandArtEngine:
-    def __init__(self, w, h):
+    def __init__(self, w, h, sand_scale=1.0):
         self.w = w
         self.h = h
+        self.sand_scale = float(sand_scale)
+        self.grain_count = max(1, int(round(BASE_GRAIN_COUNT * self.sand_scale)))
+        self.sand_budget = BASE_SAND_BUDGET * self.sand_scale
         self.wc = w // COARSE_DIV
         self.hc = h // COARSE_DIV
         self.wh = w // HALF_DIV
         self.hh = h // HALF_DIV
-        self.total_mass = float(w * h) * SAND_BUDGET
+        self.total_mass = float(w * h) * self.sand_budget
 
         yy_h, xx_h = cp.meshgrid(
             cp.linspace(-1.0, 1.0, self.hh, dtype=cp.float32),
@@ -431,14 +442,14 @@ class SandArtEngine:
         self.lambdas = (cp.linspace(0.0, 1.0, LAMBDA_STEPS, dtype=cp.float32) ** 1.6) * LAMBDA_MAX
 
         rng = cp.random.RandomState(RNG_MASS_SEED)
-        raw_mass = 0.68 + 0.68 * rng.rand(GRAIN_COUNT, dtype=cp.float32)
+        raw_mass = 0.68 + 0.68 * rng.rand(self.grain_count, dtype=cp.float32)
         self.g_mass = raw_mass * (self.total_mass / float(cp.sum(raw_mass)))
-        self.g_shade = (rng.rand(GRAIN_COUNT, dtype=cp.float32) * 2.0 - 1.0)
-        self.g_seed = rng.rand(GRAIN_COUNT, dtype=cp.float32) * (2.0 * math.pi)
-        self.px = cp.zeros(GRAIN_COUNT, dtype=cp.float32)
-        self.py = cp.zeros(GRAIN_COUNT, dtype=cp.float32)
-        self.vx = cp.zeros(GRAIN_COUNT, dtype=cp.float32)
-        self.vy = cp.zeros(GRAIN_COUNT, dtype=cp.float32)
+        self.g_shade = (rng.rand(self.grain_count, dtype=cp.float32) * 2.0 - 1.0)
+        self.g_seed = rng.rand(self.grain_count, dtype=cp.float32) * (2.0 * math.pi)
+        self.px = cp.zeros(self.grain_count, dtype=cp.float32)
+        self.py = cp.zeros(self.grain_count, dtype=cp.float32)
+        self.vx = cp.zeros(self.grain_count, dtype=cp.float32)
+        self.vy = cp.zeros(self.grain_count, dtype=cp.float32)
 
         self.rho_cur = cp.zeros((h, w), dtype=cp.float32)
         self.mass_sharp = cp.zeros((h, w), dtype=cp.float32)
@@ -462,7 +473,11 @@ class SandArtEngine:
         phase = frame_idx * 0.010
         arc1 = self.xx_h * 4.4 + 0.55 * (self.yy_h * self.yy_h) * 3.2 + self.yy_h * 3.1
         arc2 = self.yy_h * 7.8 - 0.45 * (self.xx_h * self.xx_h) * 2.8 - self.xx_h * 5.4
-        sweep_h = (
+        bg_scale = self.sand_scale ** 0.72
+        rim_boost = self.sand_scale ** (-0.42)
+        halo_falloff = 46.0 * (self.sand_scale ** 0.38)
+        far_falloff = 145.0 * (self.sand_scale ** 0.42)
+        sweep_h = bg_scale * (
             0.18
             + 0.075 * cp.sin(arc1 + phase)
             + 0.055 * cp.cos(arc2 - phase * 0.6)
@@ -474,12 +489,12 @@ class SandArtEngine:
             dist_px = distance_transform_edt(dark_bin).astype(cp.float32) * float(HALF_DIV)
             detail_w = min(1.0, float(bright_count) / (0.008 * float(half_total)))
             imp_h = sweep_h + detail_w * (
-                3.10 * cp.exp(-dist_px / 8.0)
-                + 1.65 * cp.exp(-dist_px / 46.0)
-                + 0.55 * cp.exp(-dist_px / 145.0)
+                (3.10 * rim_boost) * cp.exp(-dist_px / 7.5)
+                + 1.65 * cp.exp(-dist_px / halo_falloff)
+                + (0.55 * bg_scale) * cp.exp(-dist_px / far_falloff)
             )
         else:
-            imp_h = sweep_h + 0.25 * self.center_vig_h
+            imp_h = sweep_h + 0.25 * bg_scale * self.center_vig_h
 
         imp = cp.repeat(cp.repeat(imp_h, HALF_DIV, axis=0), HALF_DIV, axis=1)
         dark_c = dark.reshape(self.hc, COARSE_DIV, self.wc, COARSE_DIV).mean(axis=(1, 3))
@@ -524,14 +539,14 @@ class SandArtEngine:
         cdf = cp.cumsum(flat, dtype=cp.float64)
         cdf /= cdf[-1]
         rng = cp.random.RandomState(RNG_INIT_SEED)
-        u = (cp.arange(GRAIN_COUNT, dtype=cp.float64) + rng.rand(GRAIN_COUNT)) / float(GRAIN_COUNT)
+        u = (cp.arange(self.grain_count, dtype=cp.float64) + rng.rand(self.grain_count)) / float(self.grain_count)
         rng.shuffle(u)
         pix_idx = cp.searchsorted(cdf, u).astype(cp.int32)
         pix_idx = cp.clip(pix_idx, 0, self.w * self.h - 1)
         iy = (pix_idx // self.w).astype(cp.float32)
         ix = (pix_idx % self.w).astype(cp.float32)
-        self.px = cp.clip(ix + rng.rand(GRAIN_COUNT, dtype=cp.float32) - 0.5, FRAME_PAD, self.w - 1 - FRAME_PAD)
-        self.py = cp.clip(iy + rng.rand(GRAIN_COUNT, dtype=cp.float32) - 0.5, FRAME_PAD, self.h - 1 - FRAME_PAD)
+        self.px = cp.clip(ix + rng.rand(self.grain_count, dtype=cp.float32) - 0.5, FRAME_PAD, self.w - 1 - FRAME_PAD)
+        self.py = cp.clip(iy + rng.rand(self.grain_count, dtype=cp.float32) - 0.5, FRAME_PAD, self.h - 1 - FRAME_PAD)
         self.vx.fill(0.0)
         self.vy.fill(0.0)
         self.initialized = True
@@ -568,25 +583,25 @@ class SandArtEngine:
             self.seed_particles(rho_star)
 
         rho_star_c = rho_star.reshape(self.hc, COARSE_DIV, self.wc, COARSE_DIV).mean(axis=(1, 3))
-        bare = rho_star_c < 0.022
+        bare = rho_star_c < BARE_THRESH
         if int(cp.count_nonzero(bare)) > 0:
             cdist = distance_transform_edt(bare).astype(cp.float32)
             cy_g, cx_g = cp.gradient(cdist)
             gnorm = cp.sqrt(cx_g * cx_g + cy_g * cy_g + 1e-4)
-            bare_w = cp.clip(1.0 - rho_star_c * 45.0, 0.0, 1.0)
+            bare_w = cp.clip(1.0 - rho_star_c * BARE_RAMP, 0.0, 1.0)
             sweep_x = -CLEAR_SWEEP_GAIN * bare_w * (cx_g / gnorm)
             sweep_y = -CLEAR_SWEEP_GAIN * bare_w * (cy_g / gnorm)
         else:
             sweep_x = None
             sweep_y = None
 
-        blocks_g = (GRAIN_COUNT + THREADS_PER_BLOCK - 1) // THREADS_PER_BLOCK
+        blocks_g = (self.grain_count + THREADS_PER_BLOCK - 1) // THREADS_PER_BLOCK
 
         for sub in range(SUBSTEPS):
             self.rho_cur.fill(0.0)
             K_SPLAT_MASS(
                 (blocks_g,), (THREADS_PER_BLOCK,),
-                (self.px, self.py, self.g_mass, self.rho_cur, GRAIN_COUNT, self.w, self.h)
+                (self.px, self.py, self.g_mass, self.rho_cur, self.grain_count, self.w, self.h)
             )
             rho_cur_c = self.rho_cur.reshape(self.hc, COARSE_DIV, self.wc, COARSE_DIV).mean(axis=(1, 3))
             vx_ot, vy_ot = self.solve_ot_velocity(rho_cur_c, rho_star_c, sweep_x, sweep_y)
@@ -609,7 +624,7 @@ class SandArtEngine:
                     cp.float32(MAX_SUBSTEP_SPEED),
                     cp.float32(MAX_FINE_FORCE),
                     cp.float32(FRAME_PAD),
-                    GRAIN_COUNT, self.w, self.h, self.wc, self.hc
+                    self.grain_count, self.w, self.h, self.wc, self.hc
                 )
             )
 
@@ -621,7 +636,7 @@ class SandArtEngine:
             (
                 self.px, self.py, self.vx, self.vy, self.g_mass, self.g_shade,
                 self.mass_sharp, self.tone_sum, self.speed_sum,
-                GRAIN_COUNT, self.w, self.h
+                self.grain_count, self.w, self.h
             )
         )
 
@@ -643,7 +658,7 @@ class SandArtEngine:
         return cp.asnumpy(self.out_rgb)
 
 
-def build_encoder_cmd(w, h, fps_str, use_nvenc):
+def build_encoder_cmd(w, h, fps_str, use_nvenc, out_path):
     base = [
         FFMPEG_BIN, "-y", "-hide_banner", "-loglevel", "error",
         "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{w}x{h}", "-r", fps_str, "-i", "-",
@@ -657,11 +672,11 @@ def build_encoder_cmd(w, h, fps_str, use_nvenc):
         ]
     else:
         enc = ["-c:v", "libx264", "-crf", CPU_CRF, "-preset", "fast", "-pix_fmt", PIX_FMT_OUT]
-    return base + enc + ["-c:a", "copy", "-shortest", OUTPUT_VIDEO]
+    return base + enc + ["-c:a", "copy", "-shortest", out_path]
 
 
-def run_pipeline(w, h, fps_str, use_gpu):
-    engine = SandArtEngine(w, h)
+def run_pipeline(w, h, fps_str, use_gpu, out_path, sand_scale):
+    engine = SandArtEngine(w, h, sand_scale=sand_scale)
     frame_bytes = w * h
     dec_cmd = [FFMPEG_BIN, "-hide_banner", "-loglevel", "error"]
     if use_gpu:
@@ -670,7 +685,7 @@ def run_pipeline(w, h, fps_str, use_gpu):
 
     decoder = subprocess.Popen(dec_cmd, stdout=subprocess.PIPE, bufsize=frame_bytes * 8)
     encoder = subprocess.Popen(
-        build_encoder_cmd(w, h, fps_str, use_gpu),
+        build_encoder_cmd(w, h, fps_str, use_gpu, out_path),
         stdin=subprocess.PIPE, bufsize=frame_bytes * 24
     )
     idx = 0
@@ -694,9 +709,12 @@ def run_pipeline(w, h, fps_str, use_gpu):
 def render_video():
     w, h, fps_str, _ = probe_video(INPUT_VIDEO)
     use_gpu = has_nvenc()
-    rc = run_pipeline(w, h, fps_str, use_gpu)
-    if rc != 0 and use_gpu:
-        run_pipeline(w, h, fps_str, False)
+    for out_path, sand_scale in VARIANTS:
+        if SKIP_EXISTING and os.path.exists(out_path):
+            continue
+        rc = run_pipeline(w, h, fps_str, use_gpu, out_path, sand_scale)
+        if rc != 0 and use_gpu:
+            run_pipeline(w, h, fps_str, False, out_path, sand_scale)
 
 
 if __name__ == "__main__":
